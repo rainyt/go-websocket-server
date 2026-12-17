@@ -14,7 +14,7 @@ const loginTimeout = 10 * time.Second // 未登录连接的最大存活时间
 // 消息处理
 func (c *Client) OnMessage(data []byte) {
 	// 解析API操作
-	message := &ClientMessage{}
+	var message *ClientMessage = &ClientMessage{}
 	var err error
 	// 如果是二进制数据，则需要解析处理，第一位是op操作符，剩余的是内容
 	err = jsoniter.ConfigCompatibleWithStandardLibrary.Unmarshal(data, &message)
@@ -26,60 +26,49 @@ func (c *Client) OnMessage(data []byte) {
 		}
 		op := ClientAction(data[0])
 		content := data[1:]
-		message.Op = op
+		message = &ClientMessage{Op: op}
 		err = jsoniter.ConfigCompatibleWithStandardLibrary.Unmarshal(content, &message.Data)
 	}
 	if err == nil {
-		// 未登录连接超时检测：超过 loginTimeout 仍未登录则踢出
-		if c.uid == 0 && message.Op != Login && c.IsLoginTimeout(loginTimeout) {
-			c.SendError(LOGIN_ERROR, message.Op, "登录超时，连接已关闭")
-			c.Close()
+		if message == nil {
+			c.SendError(DATA_ERROR, 0, "消息不能为空")
 			return
 		}
-
-		if c.uid == 0 || message.Op == Login {
-			logs.InfoM("onWork:", message.Op, message.Data)
-			switch message.Op {
-			case Login:
-				if c.uid == 0 {
-					loginData := message.Data.(map[string]any)
-					userName := loginData["username"]
-					openId := loginData["openid"]
-					appId := util.GetMapValueToString(loginData, "appid")
-					if appId == "" {
-						c.SendError(LOGIN_ERROR, message.Op, "需要提供appid")
-						c.Close()
-						return
-					}
-					if userName == nil || openId == nil {
-						c.SendError(LOGIN_ERROR, message.Op, "需要提供openid和username")
-						c.Close()
-						return
-					}
-					// 绑定AppId
-					logs.InfoM("准备登录：", openId.(string))
-					c.appid = appId
-					c.getApp().users.Push(c)
-					// 只需要用户名和OpenId即可登陆
-					userData := c.getApp().usersSQL.login(c, openId.(string), userName.(string))
-					logs.InfoM("登陆成功：", openId.(string), userData)
-					c.SendToUserOp(&ClientMessage{
-						Op: Login,
-						Data: map[string]any{
-							"uid": userData.uid,
-						},
-					})
-				} else {
-					c.SendToUserOp(&ClientMessage{
-						Op: Login,
-						Data: map[string]any{
-							"uid": c.uid,
-						},
-					})
-				}
-		default:
-				c.SendError(OP_ERROR, message.Op, "无效的操作指令："+fmt.Sprint(message.Op))
+		// 大响应使用独立快照，在应用锁释放后编码，避免阻塞其他房间。
+		var response *ClientMessage
+		defer func() {
+			if response != nil {
+				c.SendToUserOp(response)
 			}
+		}()
+		if c.app == nil {
+			if message.Op != Login {
+				c.SendError(LOGIN_ERROR, message.Op, "请先登录")
+				return
+			}
+			var appID string = util.GetMapValueToString(message.Data, "appid")
+			var openID string = util.GetMapValueToString(message.Data, "openid")
+			var name string = util.GetMapValueToString(message.Data, "username")
+			if appID == "" || openID == "" || name == "" || len(appID) > 256 || len(openID) > 512 || len(name) > 256 {
+				c.SendError(LOGIN_ERROR, Login, "appid、openid或username为空或过长")
+				return
+			}
+			c.appid = appID
+			c.app = CurrentServer.getApp(appID)
+			c.app.mu.Lock()
+			defer c.app.mu.Unlock()
+			c.MarkLoggedIn()
+			c.app.users.Push(c)
+			c.app.usersSQL.login(c, openID, name)
+		} else {
+			c.app.mu.Lock()
+			defer c.app.mu.Unlock()
+			if !c.Connected {
+				return
+			}
+		}
+		if message.Op == Login {
+			c.SendToUserOp(&ClientMessage{Op: Login, Data: map[string]any{"uid": c.uid}})
 			return
 		}
 		switch message.Op {
@@ -95,7 +84,7 @@ func (c *Client) OnMessage(data []byte) {
 			}
 		case Message:
 			// 接收到消息
-			fmt.Println("服务器接收到消息：", message.Data)
+			return
 		case CreateRoom:
 			if c.matchOption != nil {
 				c.SendError(JOIN_ROOM_ERROR, message.Op, "正在匹配中")
@@ -105,7 +94,7 @@ func (c *Client) OnMessage(data []byte) {
 			room := c.getApp().CreateRoom(c, RoomConfigOption{
 				fps: float64(util.GetMapValueToInt(message.Data, "fps")),
 			})
-			logs.InfoM("开始创建房间", room)
+
 			if room != nil {
 				// 创建成功
 				c.SendToUserOp(&ClientMessage{
@@ -121,10 +110,7 @@ func (c *Client) OnMessage(data []byte) {
 		case GetRoomData:
 			// 获取房间信息
 			if c.room != nil {
-				c.SendToUserOp(&ClientMessage{
-					Op:   GetRoomData,
-					Data: c.room.GetRoomData(),
-				})
+				response = &ClientMessage{Op: GetRoomData, Data: c.room.GetRoomData()}
 			} else {
 				c.SendError(GET_ROOM_ERROR, message.Op, "不存在房间信息")
 			}
@@ -191,11 +177,12 @@ func (c *Client) OnMessage(data []byte) {
 		case UploadFrame:
 			if c.room != nil && c.room.frameSync {
 				// 缓存到用户数据中
-				fdata := FrameData{
-					Time: 0,
-					Data: message.Data,
+				if len(c.frames) >= 128 || c.inputBytes+len(data) > 64<<10 {
+					c.SendError(UPLOAD_FRAME_ERROR, message.Op, "单帧输入超限")
+					return
 				}
-				c.frames.Push(fdata)
+				c.inputBytes += len(data)
+				c.frames = append(c.frames, message.Data)
 				c.SendToUserOp(&ClientMessage{
 					Op: UploadFrame,
 				})
@@ -206,9 +193,9 @@ func (c *Client) OnMessage(data []byte) {
 			// 仅给某个玩家转发某些信息
 			id := util.GetMapValueToInt(message.Data, "uid")
 			data := util.GetMapValueToAny(message.Data, "data")
-			user := c.getApp().usersSQL.GetUserDataByUid(id)
-			if user != nil && user.client != nil {
-				user.client.SendToUserOp(&ClientMessage{
+			user := c.app.usersSQL.online[id]
+			if user != nil {
+				user.SendToUserOp(&ClientMessage{
 					Op: UserMessage,
 					Data: map[string]any{
 						"uid":  c.uid,
@@ -234,7 +221,6 @@ func (c *Client) OnMessage(data []byte) {
 							"action": "syncState",
 						}
 
-						c.room.userStateLock.Lock()
 						for uid, state := range c.room.userState {
 							if state != nil && state.Data != nil {
 								// 获取用户的角色选择状态
@@ -245,17 +231,17 @@ func (c *Client) OnMessage(data []byte) {
 								role := util.GetMapValueToAny(allData, "role")
 
 								// 找到对应的座位
-								for i, v := range c.room.users.List {
+								for _, v := range c.room.users.List {
 									user := v.(*Client)
 									if user.uid == uid {
-										if i == 0 {
+										if user.seat == 1 {
 											response["p1Index"] = selectedIndex
 											response["p1GroupIndex"] = groupIndex
 											response["p1Locked"] = isLocked
 											if role != nil {
 												response["p1Role"] = role
 											}
-										} else if i == 1 {
+										} else if user.seat == 2 {
 											response["p2Index"] = selectedIndex
 											response["p2GroupIndex"] = groupIndex
 											response["p2Locked"] = isLocked
@@ -268,7 +254,6 @@ func (c *Client) OnMessage(data []byte) {
 								}
 							}
 						}
-						c.room.userStateLock.Unlock()
 
 						// 发送同步状态给请求者
 						c.SendToUserOp(&ClientMessage{
@@ -319,14 +304,14 @@ func (c *Client) OnMessage(data []byte) {
 			}
 			// 匹配用户
 			num := util.GetMapValueToInt(message.Data, "number")
-			if num <= 1 {
-				c.SendError(MATCH_ERROR, message.Op, "提供的number参数必须大于2")
+			if num <= 1 || num > 100 {
+				c.SendError(MATCH_ERROR, message.Op, "匹配人数应为2至100人")
 				return
 			}
 			option := &MatchOption{}
 			b2 := util.SetJsonTo(&message.Data, option)
 			if b2 {
-				fmt.Println("匹配参数", option)
+
 				b := c.getApp().matchs.matchUser(c, option)
 				if !b {
 					c.SendError(MATCH_ERROR, message.Op, "已在匹配列表中")
@@ -342,12 +327,8 @@ func (c *Client) OnMessage(data []byte) {
 			// 更新用户信息
 			obj, bool := message.Data.(map[string]any)
 			if bool {
-				keys := make([]string, 0, len(obj))
-				for k := range obj {
-					keys = append(keys, k)
-				}
-				for _, v := range keys {
-					c.userData.Store(v, obj[v])
+				if !c.mergeState(c.userData, obj, message.Op) {
+					return
 				}
 				c.SendToUserOp(&ClientMessage{
 					Op: UpdateUserData,
@@ -368,10 +349,7 @@ func (c *Client) OnMessage(data []byte) {
 		case GetRoomOldMessage:
 			// 获取房间的历史消息记录
 			if c.room != nil {
-				c.SendToUserOp(&ClientMessage{
-					Op:   GetRoomOldMessage,
-					Data: c.room.oldMsgs,
-				})
+				response = &ClientMessage{Op: GetRoomOldMessage, Data: map[string]any{"list": append([]any{}, c.room.oldMsgs.List...)}}
 			} else {
 				c.SendError(ROOM_NOT_EXSIT, message.Op, "房间不存在")
 			}
@@ -412,7 +390,14 @@ func (c *Client) OnMessage(data []byte) {
 				c.SendError(ROOM_NOT_EXSIT, message.Op, "房间不存在")
 			} else {
 				if c.room.master == c {
-					c.room.updateCustomData(message.Data)
+					patch, ok := message.Data.(map[string]any)
+					if !ok {
+						c.SendError(DATA_ERROR, message.Op, "房间数据格式错误")
+						return
+					}
+					if !c.mergeState(c.room.customData, patch, message.Op) {
+						return
+					}
 					c.SendToUserOp(&ClientMessage{
 						Op: UpdateRoomCustomData,
 					})
@@ -476,13 +461,12 @@ func (c *Client) OnMessage(data []byte) {
 				if b {
 					start := util.GetMapValueToInt(m, "start")
 					end := util.GetMapValueToInt(m, "end")
-					if end == 0 {
-						end = c.room.frameDatas.Length()
+					frames, ok := c.room.history.query(start, end)
+					if !ok {
+						c.SendError(DATA_ERROR, message.Op, "帧区间无效、已过期或过大")
+						return
 					}
-					c.SendToUserOp(&ClientMessage{
-						Op:   GetFrameAt,
-						Data: c.room.frameDatas.List[start:end],
-					})
+					response = &ClientMessage{Op: GetFrameAt, Data: append(frames[:0:0], frames...)}
 				} else {
 					c.SendError(DATA_ERROR, message.Op, "数据结构错误")
 				}
@@ -494,12 +478,8 @@ func (c *Client) OnMessage(data []byte) {
 			} else {
 				m, b := message.Data.(map[string]any)
 				if b {
-					keys := make([]string, 0, len(m))
-					for k := range m {
-						keys = append(keys, k)
-					}
-					for _, v := range keys {
-						c.room.roomState.Data.Store(v, m[v])
+					if !c.mergeState(c.room.roomState.Data, m, message.Op) {
+						return
 					}
 					// 需要把更改数据下发给其他的所有人
 					c.room.SendToAllUserOp(&ClientMessage{
@@ -520,20 +500,14 @@ func (c *Client) OnMessage(data []byte) {
 			} else {
 				m, b := message.Data.(map[string]any)
 				if b {
-					keys := make([]string, 0, len(m))
-					for k := range m {
-						keys = append(keys, k)
-					}
-					c.room.userStateLock.Lock()
-					defer c.room.userStateLock.Unlock()
 					u, e := c.room.userState[c.uid]
 					if !e || u == nil {
 						u = &ClientState{
 							Data: util.CreateMap(),
 						}
 					}
-					for _, v := range keys {
-						u.Data.Store(v, m[v])
+					if !c.mergeState(u.Data, m, message.Op) {
+						return
 					}
 					c.room.userState[c.uid] = u
 					// 需要把更改数据下发给其他的所有人
@@ -559,7 +533,7 @@ func (c *Client) OnMessage(data []byte) {
 			} else {
 				// 停止帧同步，同时清空帧缓存
 				c.room.StopFrameSync(false)
-				c.room.frameDatas = util.CreateArray()
+				c.room.history = frameHistory{}
 				// 重置房间状态
 				c.room.roomState = &ClientState{
 					Data: util.CreateMap(),
@@ -576,11 +550,11 @@ func (c *Client) OnMessage(data []byte) {
 				c.SendError(ROOM_NOT_EXSIT, message.Op, "房间不存在")
 			} else {
 				if c.room.master == c {
-					b := util.SetJsonTo(message.Data, c.room.matchOption)
+					var option MatchOption
+					b := util.SetJsonTo(message.Data, &option)
 					if b {
-						c.SendToUserOp(&ClientMessage{
-							Op: SetRoomMatchOption,
-						})
+						c.room.matchOption = &option
+						c.SendToUserOp(&ClientMessage{Op: SetRoomMatchOption})
 					} else {
 						c.SendError(DATA_ERROR, message.Op, "数据结构错误")
 					}
@@ -590,13 +564,19 @@ func (c *Client) OnMessage(data []byte) {
 			}
 		case MatchRoom:
 			// 匹配房间
-			logs.InfoM("match room user:", c.name, ",", message.Data)
+			if c.matchOption != nil {
+				c.SendError(MATCH_ERROR, message.Op, "正在匹配中")
+				return
+			}
+			var matchOption *MatchOption = &MatchOption{}
+			if !util.SetJsonTo(message.Data, matchOption) || matchOption.Number < 0 || matchOption.Number > 100 {
+				c.SendError(MATCH_ERROR, message.Op, "匹配配置无效")
+				return
+			}
 			if c.room != nil {
-				logs.InfoM("match room fail, exsits room.", c.name)
 				c.room.ExitClient(c)
 			}
-			matchOption := &MatchOption{}
-			util.SetJsonTo(message.Data, matchOption)
+
 			c.matchOption = matchOption
 			r, err := c.getApp().MatchRoom(c)
 			if err == nil {
@@ -612,7 +592,7 @@ func (c *Client) OnMessage(data []byte) {
 				logs.InfoM("match room success, create new room", c.name)
 				r2 := c.getApp().CreateRoom(c, RoomConfigOption{maxCounts: matchOption.Number, password: "", fps: matchOption.FPS})
 				r2.matchOption = matchOption
-				r2.JoinClient(c)
+
 				c.SendToUserOp(&ClientMessage{
 					Op: MatchRoom,
 					Data: map[string]any{
@@ -625,24 +605,15 @@ func (c *Client) OnMessage(data []byte) {
 			// 获取房间列表
 			page := util.GetMapValueToInt(message.Data, "page")
 			counts := util.GetMapValueToInt(message.Data, "counts")
-			data := c.getApp().GetRoomList(page, counts)
-			if data != nil {
-				c.SendToUserOp(&ClientMessage{
-					Op: GetRoomList,
-					Data: map[string]any{
-						"onlineCounts": c.getApp().users.Length(),
-						"list":         data,
-					},
-				})
-			} else {
-				c.SendToUserOp(&ClientMessage{
-					Op: GetRoomList,
-					Data: map[string]any{
-						"onlineCounts": c.getApp().users.Length(),
-						"list":         []any{},
-					},
-				})
+			if counts < 1 || counts > 100 || page < 1 {
+				c.SendError(DATA_ERROR, message.Op, "页码或每页数量无效")
+				return
 			}
+			var rooms any = c.app.GetRoomList(page, counts)
+			if rooms == nil {
+				rooms = []RoomInfo{}
+			}
+			response = &ClientMessage{Op: GetRoomList, Data: map[string]any{"onlineCounts": c.app.users.Length(), "list": rooms}}
 		case SendServerMsg:
 			// 发送全服消息
 			c.getApp().SendServerMsg(c, message)
@@ -654,6 +625,10 @@ func (c *Client) OnMessage(data []byte) {
 			targetOp := ClientAction(util.GetMapValueToInt(message.Data, "op"))
 			if targetOp == 0 {
 				targetOp = EVENT_GetServerMsg
+			}
+			if targetOp != EVENT_GetServerMsg && targetOp != EVENT_RoomListChanged {
+				c.SendError(OP_ERROR, message.Op, "不支持的订阅事件")
+				return
 			}
 			c.getApp().addListener(c, targetOp)
 			c.SendToUserOp(&ClientMessage{
@@ -672,13 +647,13 @@ func (c *Client) OnMessage(data []byte) {
 		case GetUserDataByUID:
 			// 通过UID获取用户数据
 			uid := util.GetMapValueToInt(message.Data, "uid")
-			userdata := c.getApp().usersSQL.GetUserDataByUid(uid)
+			userdata := c.app.usersSQL.online[uid]
 			if userdata != nil {
 				c.SendToUserOp(&ClientMessage{
 					Op: message.Op,
 					Data: map[string]any{
-						"data": userdata.client.userData,
-						"name": userdata.userName,
+						"data": userdata.userData,
+						"name": userdata.name,
 						"uid":  uid,
 					},
 				})
@@ -708,17 +683,12 @@ func (c *Client) OnMessage(data []byte) {
 		case QueryRoomList:
 			roomidsRaw := util.GetMapValueToAny(message.Data, "roomids")
 			roomids, ok := roomidsRaw.([]any)
-			if ok && roomids != nil {
+			if ok && len(roomids) <= 100 && roomids != nil {
 				roomInfo := c.getApp().GetQueryRoomList(roomids)
 				if roomInfo == nil {
 					roomInfo = []any{}
 				}
-				c.SendToUserOp(&ClientMessage{
-					Op: QueryRoomList,
-					Data: map[string]any{
-						"list": roomInfo,
-					},
-				})
+				response = &ClientMessage{Op: QueryRoomList, Data: map[string]any{"list": roomInfo}}
 			} else {
 				c.SendError(OP_ERROR, message.Op, "roomids参数错误")
 			}
@@ -726,6 +696,15 @@ func (c *Client) OnMessage(data []byte) {
 			c.SendError(OP_ERROR, message.Op, "无效的操作指令："+fmt.Sprint(message.Op))
 		}
 	} else {
-		fmt.Println("处理命令失败", string(data), err.Error())
+		c.SendError(DATA_ERROR, 0, "无法解析消息")
 	}
+}
+
+// 同一应用的状态在业务锁内更新，避免限额校验与写入之间出现并发修改。
+func (c *Client) mergeState(target *util.Map, patch map[string]any, op ClientAction) bool {
+	if target.MergeLimited(patch, 1024, 64<<10) {
+		return true
+	}
+	c.SendError(DATA_ERROR, op, "状态超过1024个键或64 KiB")
+	return false
 }

@@ -1,8 +1,9 @@
 package net
 
 import (
-	"runtime"
-	"websocket_server/logs"
+	"time"
+
+	"websocket_server/runtime"
 	"websocket_server/util"
 	"websocket_server/websocketv2"
 
@@ -50,9 +51,9 @@ const (
 	UpdateRoomUserData         ClientAction = 34 // 更新房间用户中的数据
 	GetRoomList                ClientAction = 35 // 获取房间列表
 	SendServerMsg              ClientAction = 36 // 发送全服消息
-	EVENT_GetServerMsg          ClientAction = 37 // 接收到全服消息
-	ListenerServer          ClientAction = 38 // 侦听服务器通知（data中可指定op，默认为EVENT_GetServerMsg）
-	CannelListenerServer    ClientAction = 39 // 取消侦听服务器通知（data中可指定op，默认为EVENT_GetServerMsg）
+	EVENT_GetServerMsg         ClientAction = 37 // 接收到全服消息
+	ListenerServer             ClientAction = 38 // 侦听服务器通知（data中可指定op，默认为EVENT_GetServerMsg）
+	CannelListenerServer       ClientAction = 39 // 取消侦听服务器通知（data中可指定op，默认为EVENT_GetServerMsg）
 	GetUserDataByUID           ClientAction = 40 // 通过UID获取用户数据
 	GetServerOldMsg            ClientAction = 41 // 获取全服历史消息
 	ExtendsCall                ClientAction = 42 // 调用扩展方法
@@ -63,7 +64,7 @@ const (
 	StopFrameSyncWithoutUnlock ClientAction = 47 // 停止帧同步但不解锁房间（适用于游戏结束后，等待玩家结算的情况
 	SwitchSeat                 ClientAction = 48 // 更换座位
 	SeatUpdate                 ClientAction = 49 // 座位更新通知
-	EVENT_RoomListChanged            ClientAction = 50 // 房间列表变更通知
+	EVENT_RoomListChanged      ClientAction = 50 // 房间列表变更通知
 )
 
 type ClientMessage struct {
@@ -99,10 +100,15 @@ const (
 )
 
 type Client struct {
-	*websocketv2.WebSocket              // WebSocket基础类
+	*websocketv2.WebSocket // WebSocket基础类
+	app                    *App
+	account                *RegisterUserData
+	expiry                 *time.Timer
+	inputBytes             int
+	Connected              bool
 	room                   *Room        // 房间（每个用户只会进入到一个房间中）
 	userData               *util.Map    // 用户自定义数据
-	frames                 *util.Array  // 用户帧同步缓存操作
+	frames                 []any        // 用户帧同步缓存操作
 	uid                    int          // 用户ID
 	name                   string       // 用户名称
 	seat                   int          // 房间座位号（1~maxCounts，0=未分配）
@@ -112,68 +118,95 @@ type Client struct {
 
 // 发送数据给所有人
 func (c *Client) SendToAllUser(data []byte) {
-	for _, v := range c.getApp().users.List {
+	if c.app == nil {
+		return
+	}
+	for _, v := range c.app.users.Snapshot() {
 		v.(*Client).SendToUser(data)
 	}
 }
 
 // 获取App
 func (c *Client) getApp() *App {
-	return CurrentServer.getApp(c.appid)
+	return c.app
 }
 
 // 单独发送数据到当前用户（直接投递到发送通道，由writeMessage协程消费）
 func (c *Client) SendToUser(data []byte) {
-	if c.Connected {
+	if c.WebSocket != nil {
 		c.SendBytes(data)
 	}
 }
 
 // 发送客户端数据到当前用户
 func (c *Client) SendToUserOp(data *ClientMessage) {
-	if data != nil {
-		// 指针会有nil丢失的情况，保护数据
-		var value ClientMessage = ClientMessage{
-			Op:   data.Op,
-			Data: data.Data,
-		}
-		v, err := jsoniter.ConfigCompatibleWithStandardLibrary.Marshal(value)
-		if err == nil {
-			c.SendToUser(v)
-		}
+	if data == nil || c.WebSocket == nil {
+		return
 	}
+	packet, err := jsoniter.ConfigCompatibleWithStandardLibrary.Marshal(data)
+	if err != nil || len(packet) > websocketv2.MaxPacketBytes {
+		if data.Op != Error {
+			c.SendError(DATA_ERROR, data.Op, "响应无法编码或超过大小限制")
+		}
+		return
+	}
+	c.SendToUser(packet)
 }
 
-// 用户离线时触发
-func (c *Client) OnUserOut() {
-	// 如果存在房间时，则需要退出房间
-	logs.InfoM("用户" + c.name + ".OnUserOut")
-	c.Connected = false
-	if c.room != nil {
-		logs.InfoM("用户" + c.name + "退出房间")
-		// 如果房间存在，而且房间没有锁定时，离线则可以直接退出房间
-		if c.room.isInvalidRoom() {
-			c.getApp().TryExitRoom(c)
-		} else if !c.room.lock {
-			c.getApp().ExitRoom(c)
-		} else {
-			// 离线状态
-			c.room.SendToAllUserOp(&ClientMessage{
-				Op:   OutOnlineRoomClient,
-				Data: c.GetUserData(),
-			}, c)
-			c.getApp().TryExitRoom(c)
-		}
-		// 从服务器列表中删除
+// 仅在所属应用的锁内调用。旧连接的迟到清理不能覆盖新会话。
+func (c *Client) detach() {
+	if !c.Connected {
+		return
 	}
-	c.getApp().users.Remove(c)
-	// 从所有服务器通知侦听中删除
-	c.getApp().removeAllListeners(c)
-	// 从服务器匹配列表中取消
-	c.getApp().matchs.cannelMatchUser(c)
-	// 关闭缓存区
-	// close(c.WriteChannel)
-	// 触发扩展关闭接口
+	c.Connected = false
+	var app *App = c.app
+	if app.usersSQL.online[c.uid] == c {
+		delete(app.usersSQL.online, c.uid)
+	}
+	app.users.Remove(c)
+	app.removeAllListeners(c)
+	app.matchs.cannelMatchUser(c)
+	var r *Room = c.room
+	if r == nil {
+		return
+	}
+	if !r.lock || r.isInvalidRoom() {
+		r.ExitClient(c)
+		return
+	}
+	// 锁房仅保留座位和业务资料，避免引用已关闭的套接字和积压的消息。
+	var seat *Client = &Client{app: app, uid: c.uid, name: c.name, room: r, seat: c.seat, userData: c.userData, frames: c.frames, inputBytes: c.inputBytes}
+	for i, v := range r.users.List {
+		if v == c {
+			r.users.List[i] = seat
+			break
+		}
+	}
+	if r.master == c {
+		r.master = seat
+	}
+	c.room = nil
+	app.usersSQL.reserved[seat.uid] = seat
+	seat.expiry = time.AfterFunc(2*time.Minute, func() {
+		defer runtime.GoRecover()
+		app.mu.Lock()
+		defer app.mu.Unlock()
+		if app.usersSQL.reserved[seat.uid] == seat {
+			r.ExitClient(seat)
+		}
+	})
+	r.SendToAllUserOp(&ClientMessage{Op: OutOnlineRoomClient, Data: seat.GetUserData()}, seat)
+}
+
+func (c *Client) OnUserOut() {
+	if c.app == nil {
+		return
+	}
+	func() {
+		c.app.mu.Lock()
+		defer c.app.mu.Unlock()
+		c.detach()
+	}()
 	for _, cf := range CurrentServer.OnClosedApi {
 		cf.Call(c, &ClientMessage{}, nil)
 	}
@@ -196,25 +229,24 @@ func (c *Client) GetUserData() any {
 	data["uid"] = c.uid
 	data["name"] = c.name
 	data["seat"] = c.seat
-	data["data"] = c.userData.Data
+	data["data"] = c.userData.Copy()
 	return data
 }
 
 // 获取注册数据
 func (c *Client) GetRegisterUserData() *RegisterUserData {
-	return c.getApp().usersSQL.GetUserDataByUid(c.uid)
+	return c.account
 }
 
 // 创建客户端对象
 func CreateClient(c *websocketv2.WebSocket) *Client {
 	client := &Client{
 		userData: util.CreateMap(),
-		frames:   util.CreateArray(),
 	}
 	client.WebSocket = c
 	client.Connected = true
 	// 创建Handle绑定
-	logs.InfoM("线程数量：", runtime.NumGoroutine())
+
 	client.OnUserOutCallback = client.OnUserOut
 	client.OnWorkData = client.OnMessage
 	return client

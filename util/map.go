@@ -7,8 +7,10 @@ import (
 )
 
 type Map struct {
-	lock sync.RWMutex
-	Data map[string]any
+	lock  sync.RWMutex
+	size  int
+	sizes map[string]int
+	Data  map[string]any
 }
 
 // Copy 返回 Data 的浅拷贝（遍历复制，比 JSON 往返高效）
@@ -32,6 +34,8 @@ func CreateMap() *Map {
 func (m *Map) Store(key string, data any) {
 	m.lock.Lock()
 	m.Data[key] = data
+	m.sizes = nil
+	m.size = 0
 	m.lock.Unlock()
 }
 
@@ -99,4 +103,60 @@ func SetJsonTo(data any, to any) bool {
 		}
 	}
 	return false
+}
+
+// MergeLimited 按编码后的字节数和键数限制增量更新，超限时整批拒绝。
+// 值来自已解析的消息，写入后按只读数据使用。
+func (m *Map) MergeLimited(patch map[string]any, maxKeys, maxBytes int) bool {
+	m.lock.Lock()
+	defer m.lock.Unlock()
+	if len(patch) > maxKeys {
+		return false
+	}
+	if m.sizes == nil && len(m.Data) > 0 {
+		var existing map[string]int = make(map[string]int, len(m.Data))
+		var total int
+		for k, v := range m.Data {
+			raw, err := jsoniter.ConfigCompatibleWithStandardLibrary.Marshal(map[string]any{k: v})
+			if err != nil {
+				return false
+			}
+			existing[k] = len(raw)
+			total += len(raw)
+		}
+		m.size, m.sizes = total, existing
+	}
+	var nextSize int = m.size
+	var count int = len(m.Data)
+	var sizes map[string]int = make(map[string]int, len(patch))
+	for key, value := range patch {
+		if _, exists := m.Data[key]; !exists {
+			count++
+		}
+		if count > maxKeys {
+			return false
+		}
+		raw, err := jsoniter.ConfigCompatibleWithStandardLibrary.Marshal(value)
+		if err != nil {
+			return false
+		}
+		encodedKey, err := jsoniter.ConfigCompatibleWithStandardLibrary.Marshal(key)
+		if err != nil {
+			return false
+		}
+		sizes[key] = len(encodedKey) + len(raw) + 2
+		nextSize += sizes[key] - m.sizes[key]
+	}
+	if nextSize+2 > maxBytes {
+		return false
+	}
+	if m.sizes == nil {
+		m.sizes = make(map[string]int)
+	}
+	for key, value := range patch {
+		m.Data[key] = value
+		m.sizes[key] = sizes[key]
+	}
+	m.size = nextSize
+	return true
 }

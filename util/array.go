@@ -26,7 +26,9 @@ func (a *Array) Remove(o any) bool {
 	defer a.lock.Unlock()
 	for i := 0; i < len(a.List); i++ {
 		if a.List[i] == o {
-			a.List = append(a.List[0:i], a.List[i+1:]...)
+			copy(a.List[i:], a.List[i+1:])
+			a.List[len(a.List)-1] = nil
+			a.List = a.List[:len(a.List)-1]
 			return true
 		}
 	}
@@ -50,4 +52,11 @@ func (a *Array) IndexOf(o any) int {
 		}
 	}
 	return -1
+}
+
+// Snapshot 返回独立切片，便于在容器锁外广播。
+func (a *Array) Snapshot() []any {
+	a.lock.RLock()
+	defer a.lock.RUnlock()
+	return append([]any{}, a.List...)
 }

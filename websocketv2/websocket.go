@@ -1,214 +1,129 @@
 package websocketv2
 
 import (
-	"log"
 	"sync"
 	"time"
-	"websocket_server/logs"
 	"websocket_server/runtime"
-	"websocket_server/util"
 
 	"github.com/gorilla/websocket"
 )
 
-// 消息数据
-type MessageByte struct {
-	callback chan int
-	data     []byte
-}
-
 const (
-	// 允许向对等方写入消息的时间。
-	writeWait = 30 * time.Second
-
-	// 读取来自对等方的下一条pong消息的时间。
-	pongWait = 60 * time.Second
-
-	// 使用此周期向对等点发送ping。必须小于pong等待。
-	pingPeriod = (pongWait * 9) / 10
-
-	// 对等方允许的最大消息大小（64KB，防止恶意大消息 DoS）。
+	writeWait      = 10 * time.Second
+	pongWait       = 60 * time.Second
+	pingPeriod     = 25 * time.Second
 	maxMessageSize = 64 * 1024
+	MaxPacketBytes = 16 << 20
+	maxQueuedBytes = MaxPacketBytes + (1 << 20)
 )
 
-// WebSocket包装器
+// WebSocket 的读协程负责业务生命周期，写协程只消费不可变消息。
 type WebSocket struct {
-	// WebSocket连接器
-	conn *websocket.Conn
-
-	// Buffered channel of outbound messages.
-	send chan *MessageByte
-
-	Connected bool
-
-	// 是否已经关闭通道
-	isClosed bool
-
-	// 是否已经释放
-	isReleased bool
-
-	// 是否已经取消注册过程中
-	isUnregister bool
-
-	// 连接创建时间（用于未登录超时检测）
-	createdAt time.Time
-
-	// 关闭保护锁，防止readMessage/writeMessage双协程重复清理
-	closeMu sync.Mutex
-
-	userData map[string]any
-
-	frames *util.Array
-
+	conn              *websocket.Conn
+	send              chan []byte
+	done              chan struct{}
+	mu                sync.Mutex
+	queued            int
+	closed            bool
+	loginDeadline     time.Time
+	loggedIn          bool
 	OnUserOutCallback func()
-
-	OnWorkData func(data []byte)
-}
-
-// 发送二进制数据（非阻塞，通道满时丢弃消息防止发送端阻塞）
-func (client *WebSocket) SendBytes(data []byte) {
-	select {
-	case client.send <- &MessageByte{
-		callback: nil,
-		data:     data,
-	}:
-	default:
-		logs.ErrorF("send channel full, dropping message")
-	}
-}
-
-// cleanup 安全关闭连接（幂等，仅首次调用生效）
-func (c *WebSocket) cleanup() {
-	c.closeMu.Lock()
-	if c.isClosed {
-		c.closeMu.Unlock()
-		return
-	}
-	c.isClosed = true
-	c.closeMu.Unlock()
-
-	// 先关闭底层连接，确保 FD 立即释放，不受 unregister 通道阻塞影响
-	c.conn.Close()
-
-	// 非阻塞发送到 unregister 通道，防止 hub 处理慢或挂掉时阻塞 cleanup 导致 FD 泄漏
-	data := &RegisterClient{
-		Client: c,
-	}
-	select {
-	case SERVER_HUB.unregister <- data:
-		logs.InfoM("ready unregister", data.Client)
-	default:
-		logs.ErrorF("unregister channel full, triggering callback directly")
-		// 通道满时直接异步执行回调，不阻塞当前 goroutine 退出
-		if c.OnUserOutCallback != nil {
-			go c.OnUserOutCallback()
-		}
-	}
+	OnWorkData        func([]byte)
 }
 
 func CreateWebSocketClient(conn *websocket.Conn) *WebSocket {
-	client := &WebSocket{conn: conn, send: make(chan *MessageByte, 256), Connected: true, isClosed: false,
-		isReleased: false, isUnregister: false, createdAt: time.Now(),
-		userData: map[string]any{}, frames: util.CreateArray()}
-	go client.readMessage()
-	go client.writeMessage()
-	return client
+	return &WebSocket{conn: conn, send: make(chan []byte, 256), done: make(chan struct{})}
 }
 
-func (c *WebSocket) readMessage() {
+// Run 在回调绑定后由请求协程调用。断线清理与最后一条业务指令顺序执行。
+func (c *WebSocket) Run(timeout time.Duration) {
 	defer runtime.GoRecover()
-	defer c.cleanup()
+	defer c.OnUserOutCallback()
+	defer c.Close()
+	c.loginDeadline = time.Now().Add(timeout)
 	c.conn.SetReadLimit(maxMessageSize)
-	c.conn.SetReadDeadline(time.Now().Add(pongWait))
+	c.conn.SetReadDeadline(c.loginDeadline)
 	c.conn.SetPongHandler(func(string) error {
-		c.conn.SetReadDeadline(time.Now().Add(pongWait))
-		return nil
-	})
-	for {
-		var data []byte
-		_, data, err := c.conn.ReadMessage()
-		if err != nil {
-			if websocket.IsUnexpectedCloseError(err) {
-				logs.ErrorF("error: %v", err)
-			} else {
-				logs.ErrorF("error: %v", err)
-			}
-			break
+		if !c.loggedIn {
+			return nil
 		}
-		// 处理客户端数据
-		c.onWork(data)
+		return c.conn.SetReadDeadline(time.Now().Add(pongWait))
+	})
+	go c.writeMessage()
+	for {
+		_, data, err := c.conn.ReadMessage()
+		if err != nil || (!c.loggedIn && !time.Now().Before(c.loginDeadline)) {
+			return
+		}
+		c.OnWorkData(data)
+		select {
+		case <-c.done:
+			return
+		default:
+		}
 	}
+}
+
+// 仅由处理登录的读协程调用。
+func (c *WebSocket) MarkLoggedIn() {
+	c.loggedIn = true
+	c.conn.SetReadDeadline(time.Now().Add(pongWait))
+}
+
+// 队列超限时终止慢连接，避免丢帧后继续参与同步。
+func (c *WebSocket) SendBytes(data []byte) bool {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return false
+	}
+	if len(data) <= maxQueuedBytes-c.queued {
+		select {
+		case c.send <- data:
+			c.queued += len(data)
+			c.mu.Unlock()
+			return true
+		default:
+		}
+	}
+	c.mu.Unlock()
+	c.Close()
+	return false
+}
+
+func (c *WebSocket) Close() {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
+	c.closed = true
+	close(c.done)
+	c.mu.Unlock()
+	c.conn.Close()
 }
 
 func (c *WebSocket) writeMessage() {
-	ticker := time.NewTicker(pingPeriod)
 	defer runtime.GoRecover()
-	defer func() {
-		logs.InfoM("writeMessage stop.")
-		ticker.Stop()
-	}()
-	defer c.cleanup()
+	defer c.Close()
+	var ticker *time.Ticker = time.NewTicker(pingPeriod)
+	defer ticker.Stop()
 	for {
 		select {
-		case message, ok := <-c.send:
+		case <-c.done:
+			return
+		case data := <-c.send:
 			c.conn.SetWriteDeadline(time.Now().Add(writeWait))
-			if !ok {
-				// The hub closed the channel.
-				c.conn.WriteMessage(websocket.CloseMessage, []byte{})
-				logs.InfoM("socket closed.")
-				if message.callback != nil {
-					message.callback <- 1
-				}
+			if c.conn.WriteMessage(websocket.TextMessage, data) != nil {
 				return
 			}
-
-			w, err := c.conn.NextWriter(websocket.TextMessage)
-			if err != nil {
-				if message.callback != nil {
-					message.callback <- 1
-				}
-				log.Panicln("write err", err)
-				return
-			}
-			w.Write(message.data)
-
-			if message.callback != nil {
-				message.callback <- 0
-			}
-
-			// Add queued chat messages to the current websocket message.
-			// n := len(c.send)
-			// for i := 0; i < n; i++ {
-			// 	w.Write(newline)
-			// 	w.Write(<-c.send)
-			// }
-
-			if err := w.Close(); err != nil {
-				return
-			}
-
+			c.mu.Lock()
+			c.queued -= len(data)
+			c.mu.Unlock()
 		case <-ticker.C:
-			c.conn.SetWriteDeadline(time.Now().Add(writeWait))
-			if err := c.conn.WriteMessage(websocket.PingMessage, nil); err != nil {
-				return
-			}
-			if c.isClosed {
+			if c.conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(writeWait)) != nil {
 				return
 			}
 		}
 	}
-}
-
-func (c *WebSocket) onWork(data []byte) {
-	c.OnWorkData(data)
-}
-
-// IsLoginTimeout 检查连接是否超过登录等待时间
-func (c *WebSocket) IsLoginTimeout(timeout time.Duration) bool {
-	return time.Since(c.createdAt) > timeout
-}
-
-// Close 安全关闭WebSocket连接（幂等，可多次调用）
-func (c *WebSocket) Close() {
-	c.cleanup()
 }

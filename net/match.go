@@ -86,7 +86,7 @@ func (m *Matchs) mathMatch(c *Client) {
 				// 并通知所有玩家匹配成功
 				room.SendToAllUserOp(&ClientMessage{Op: Matched}, nil)
 				// 所有玩家退出匹配
-				for _, v3 := range mg.users.List {
+				for _, v3 := range append([]any(nil), mg.users.List...) {
 					m.cannelMatchUser(v3.(*Client))
 				}
 			}
@@ -104,53 +104,38 @@ func (m *Matchs) mathMatch(c *Client) {
 
 // 匹配客户端用户
 func (o *MatchOption) matchClient(c *Client) bool {
-	if c.matchOption == nil {
-		logs.InfoM("用户没有匹配参数")
+	if c.matchOption == nil || o.Key != c.matchOption.Key || o.Number != c.matchOption.Number {
 		return false
 	}
-	// 需先验证Key是否一致，或者无要求
-	if o.Key == c.matchOption.Key {
-		// 人数验证
-		if o.Number == c.matchOption.Number {
-			// FPS校验（0视为默认值30，不同FPS不匹配）
-			groupFPS := o.FPS
-			if groupFPS == 0 {
-				groupFPS = 30
-			}
-			clientFPS := c.matchOption.FPS
-			if clientFPS == 0 {
-				clientFPS = 30
-			}
-			if groupFPS != clientFPS {
-				logs.InfoM("匹配验证错误：FPS不匹配")
-				return false
-			}
-			// 参数验证
-			for k, mr := range o.Range {
-				v := c.userData.GetData(k, nil)
-				if v != nil {
-					i, b2 := v.(int)
-					if b2 {
-						if !(mr.Min <= i && i <= mr.Max) {
-							logs.InfoM("匹配验证错误：范围值不匹配")
-							return false
-						}
-					} else {
-						logs.InfoM("匹配验证错误：无法获取" + k + "比较参数")
-						return false
-					}
-				} else {
-					logs.InfoM("匹配验证错误：range不匹配")
-					return false
-				}
-			}
-		} else {
-			logs.InfoM("匹配验证错误：房间人数不匹配")
+	if normalizedFPS(o.FPS) != normalizedFPS(c.matchOption.FPS) {
+		return false
+	}
+	for k, bounds := range o.Range {
+		var n float64
+		switch v := c.userData.GetData(k, nil).(type) {
+		case int:
+			n = float64(v)
+		case float64:
+			n = v
+		default:
 			return false
 		}
-	} else {
-		// logs.InfoM("匹配验证错误：key不匹配")
-		return false
+		if n < float64(bounds.Min) || n > float64(bounds.Max) {
+			return false
+		}
 	}
 	return true
+}
+
+func normalizedFPS(fps float64) float64 {
+	if fps <= 0 {
+		return 30
+	}
+	if fps < 1 {
+		return 1
+	}
+	if fps > 120 {
+		return 120
+	}
+	return fps
 }

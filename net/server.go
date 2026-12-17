@@ -5,7 +5,6 @@ import (
 	"net/http"
 	"reflect"
 	"sync"
-	"sync/atomic"
 	"time"
 	"websocket_server/logs"
 	"websocket_server/util"
@@ -13,6 +12,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
+	jsoniter "github.com/json-iterator/go"
 )
 
 var CurrentServer *Server
@@ -51,7 +51,8 @@ func (c *CallFunc) Call(client *Client, message *ClientMessage, data any) {
 
 // 服务器方法
 type Server struct {
-	apps             *util.Map            // 所有应用的管理网
+	appsMu           sync.Mutex
+	apps             map[string]*App      // 所有应用的管理网
 	ConnectCounts    int                  // 当前连接数
 	MaxConnectCounts int                  // 当前服务器最大连接数
 	ExtendsApi       map[string]*CallFunc // 扩展方法
@@ -102,14 +103,16 @@ func (s *Server) InitServer() {
 	CurrentServer = s
 	s.ExtendsApi = map[string]*CallFunc{}
 	s.OnClosedApi = map[string]*CallFunc{}
-	s.apps = util.CreateMap()
+	s.apps = make(map[string]*App)
 }
 
 // 开始侦听WebSocket服务器（ws）
 func (s *Server) Listen(ip string, port int) {
-	s.InitServer()
+	if CurrentServer == nil {
+		s.InitServer()
+	}
 	fmt.Println("[WS]Server start:" + ip + ":" + fmt.Sprint(port))
-	go websocketv2.Init()
+
 	httpServer := gin.Default()
 	httpServer.Any("/", upgradeToWebsocket)
 	httpServer.GET("/hxonline", upgradeToWebsocket)
@@ -131,9 +134,11 @@ func (s *Server) Listen(ip string, port int) {
 
 // 开始侦听TLS协议WebSocket服务器（wss）
 func (s *Server) ListenTLS(ip string, port int) {
-	s.InitServer()
+	if CurrentServer == nil {
+		s.InitServer()
+	}
 	fmt.Println("[WS]Server start:" + ip + ":" + fmt.Sprint(port))
-	go websocketv2.Init()
+
 	httpServer := gin.Default()
 	httpServer.Any("/", upgradeToWebsocket)
 	httpServer.GET("/hxonline", upgradeToWebsocket)
@@ -183,9 +188,10 @@ func upgradeToWebsocket(c *gin.Context) {
 		})
 		return
 	}
-	logs.InfoM("upgradeToWebsocket...")
+
 	client := websocketv2.CreateWebSocketClient(conn)
 	CreateClient(client)
+	client.Run(loginTimeout)
 }
 
 // 追加用户
@@ -195,25 +201,28 @@ func (s *Server) PushUser(c *Client) {
 
 // 获取App对象
 func (s *Server) getApp(appid string) *App {
-	app := s.apps.GetData(appid, nil)
+	s.appsMu.Lock()
+	defer s.appsMu.Unlock()
+	var app *App = s.apps[appid]
 	if app == nil {
 		app = &App{}
-		app.(*App).initApp()
-		s.apps.Store(appid, app)
+		app.initApp()
+		s.apps[appid] = app
 	}
-	return app.(*App)
+	return app
 }
 
 type App struct {
-	users              *util.Array  // 用户列表
-	rooms              *util.Array  // 房间列表
-	matchs             *Matchs      // 匹配管理
-	usersSQL           *UserDataSQL // 用户数据库，管理已注册、登陆的用户基础信息
-	msglist            *util.Array                       // 全服消息列表
-	listeners          map[ClientAction]*util.Array        // 统一通知侦听表（按OP分组）
-	nextRoomId         int64        // 下一个新房间ID（无复用ID时使用）
-	freedRoomIds       []int        // 可复用的已释放房间ID栈
-	roomIdMu           sync.Mutex   // 保护 freedRoomIds
+	// 串行提交同一应用的指令、离线清理与帧事件，禁止在持锁时等待其他业务协程。
+	mu           sync.Mutex
+	users        *util.Array                  // 用户列表
+	rooms        *util.Array                  // 房间列表
+	matchs       *Matchs                      // 匹配管理
+	usersSQL     *UserDataSQL                 // 用户数据库，管理已注册、登陆的用户基础信息
+	msglist      *util.Array                  // 全服消息列表
+	listeners    map[ClientAction]*util.Array // 统一通知侦听表（按OP分组）
+	nextRoomId   int64                        // 下一个新房间ID（无复用ID时使用）
+	freedRoomIds []int                        // 可复用的已释放房间ID栈
 }
 
 // 初始化App
@@ -227,39 +236,36 @@ func (s *App) initApp() {
 	s.msglist = util.CreateArray()
 	s.listeners = map[ClientAction]*util.Array{}
 	s.usersSQL = &UserDataSQL{
-		users: map[string]*RegisterUserData{},
+		users:    map[string]*RegisterUserData{},
+		online:   make(map[int]*Client),
+		reserved: make(map[int]*Client),
 	}
 }
 
 // allocateRoomId 分配房间ID（优先复用已释放的ID，无可用时自增新ID）
 func (s *App) allocateRoomId() int {
-	s.roomIdMu.Lock()
-	defer s.roomIdMu.Unlock()
 	if len(s.freedRoomIds) > 0 {
-		// 弹栈复用最小ID
+		// 复用最近释放的房间编号
 		id := s.freedRoomIds[len(s.freedRoomIds)-1]
 		s.freedRoomIds = s.freedRoomIds[:len(s.freedRoomIds)-1]
 		return id
 	}
-	return int(atomic.AddInt64(&s.nextRoomId, 1))
+	s.nextRoomId++
+	return int(s.nextRoomId)
 }
 
 // recycleRoomId 回收房间ID供后续复用
 func (s *App) recycleRoomId(id int) {
-	s.roomIdMu.Lock()
 	s.freedRoomIds = append(s.freedRoomIds, id)
-	s.roomIdMu.Unlock()
 }
 
 // removeRoom 从房间列表中移除房间并回收其ID（幂等，重复调用安全）
 func (s *App) removeRoom(room *Room) {
-	room.removeMu.Lock()
 	if room.removed {
-		room.removeMu.Unlock()
 		return
 	}
 	room.removed = true
-	room.removeMu.Unlock()
+	room.stopLoop()
 
 	s.rooms.Remove(room)
 	s.recycleRoomId(room.id)
@@ -313,7 +319,7 @@ func (s *App) GetServerMsg(user *Client, newCounts int) {
 	if newCounts > s.msglist.Length() {
 		newCounts = s.msglist.Length()
 	}
-	logs.InfoM("newCounts=", newCounts)
+
 	if newCounts == 0 {
 		// 返回空消息
 		return
@@ -329,11 +335,14 @@ func (s *App) GetServerMsg(user *Client, newCounts int) {
 
 }
 
-
 // 统一通知（按OP向所有订阅者推送）
 func (s *App) notifyListeners(op ClientAction, data any, excludeUser ...*Client) {
 	arr, ok := s.listeners[op]
-	if !ok {
+	if !ok || arr.Length() == 0 {
+		return
+	}
+	packet, err := jsoniter.ConfigCompatibleWithStandardLibrary.Marshal(ClientMessage{Op: op, Data: data})
+	if err != nil {
 		return
 	}
 	for _, v := range arr.List {
@@ -346,10 +355,7 @@ func (s *App) notifyListeners(op ClientAction, data any, excludeUser ...*Client)
 			}
 		}
 		if !skip {
-			u.SendToUserOp(&ClientMessage{
-				Op:   op,
-				Data: data,
-			})
+			u.SendToUser(packet)
 		}
 	}
 }
@@ -370,24 +376,17 @@ func (s *App) CreateRoom(user *Client, option RoomConfigOption) *Room {
 	create_uid := s.allocateRoomId()
 
 	// 帧率：默认 30 FPS，允许客户端自定义（最低 1，最高 120，0 使用默认值）
-	fps := option.fps
-	if fps <= 0 {
-		fps = 30
-	} else if fps < 1 {
-		fps = 1
-	} else if fps > 120 {
-		fps = 120
-	}
+	var fps float64 = normalizedFPS(option.fps)
 	interval := float64(time.Second) / fps
 
 	// 如果房间没有定义最大人数，则默认为10个
-	if option.maxCounts == 0 {
+	if option.maxCounts <= 0 {
 		option.maxCounts = 10
 	} else if option.maxCounts > 100 {
 		option.maxCounts = 100
 	}
 
-	room := Room{
+	room := Room{app: s,
 		id:        create_uid,
 		master:    user,
 		interval:  time.Duration(interval),
@@ -399,11 +398,9 @@ func (s *App) CreateRoom(user *Client, option RoomConfigOption) *Room {
 			Data: util.CreateMap(),
 		},
 		customData: util.CreateMap(),
-		frameDatas: util.CreateArray(),
 	}
 	s.rooms.Push(&room)
 	room.JoinClient(user)
-	s.broadcastRoomListChanged()
 	return &room
 }
 
@@ -444,38 +441,6 @@ func (s *App) ExitRoom(c *Client) {
 	}
 }
 
-// 尝试退出房间
-func (s *App) TryExitRoom(c *Client) {
-	logs.InfoM("Try Exit Room, ready:", c.name)
-	if c.room != nil {
-		hasConnected := false
-		room := c.room
-		for _, v := range room.users.List {
-			client := v.(*Client)
-			if client != c && client.Connected {
-				logs.InfoM("Try Exit Room Exist Client...", client.name)
-				hasConnected = true
-				break
-			}
-		}
-		if !hasConnected {
-			// 所有人已经离开
-			var clients []*Client = []*Client{}
-			for _, v := range room.users.List {
-				client := v.(*Client)
-				clients = append(clients, client)
-			}
-			for _, v := range clients {
-				room.ExitClient(v)
-			}
-			s.removeRoom(room)
-			logs.InfoM("Try Exit Room...", room.id)
-		} else {
-			logs.InfoM("Try Exit Room fail, hasConnected.", room.id)
-		}
-	}
-}
-
 // 匹配房间
 func (s *App) MatchRoom(c *Client) (*Room, error) {
 	if c.room == nil {
@@ -506,9 +471,12 @@ type RoomInfo struct {
 
 // 获取指定范围的房间列表状态（仅返回房间当前人数、房间ID、是否有密码等基础信息）
 func (s *App) GetRoomList(page int, counts int) any {
+	if counts <= 0 || page <= 0 {
+		return nil
+	}
 	len := s.rooms.Length()
-	allpage := int(len/counts) + 1
-	fmt.Println("查询房间page=" + fmt.Sprint(page) + "allpage=" + fmt.Sprint(allpage))
+	allpage := (len-1)/counts + 1
+
 	roomLen := s.rooms.Length()
 	if page > 0 && page <= allpage && roomLen > 0 {
 		// 开始截取的位置
@@ -541,32 +509,25 @@ func (s *App) GetRoomList(page int, counts int) any {
 
 // 根据房间ID查询房间列表
 func (s *App) GetQueryRoomList(roomids []any) any {
-	hasId := func(id int) bool {
-		for _, v := range roomids {
-			// 安全处理 JSON 反序列化的多种数字类型
-			switch val := v.(type) {
-			case float64:
-				if val == float64(id) {
-					return true
-				}
-			case int:
-				if val == id {
-					return true
-				}
-			case int64:
-				if int(val) == id {
-					return true
-				}
+	var ids map[int]bool = make(map[int]bool, len(roomids))
+	for _, v := range roomids {
+		switch n := v.(type) {
+		case float64:
+			if n == float64(int(n)) {
+				ids[int(n)] = true
 			}
+		case int:
+			ids[n] = true
+		case int64:
+			ids[int(n)] = true
 		}
-		return false
 	}
 	list := s.rooms.List
 	if list != nil {
 		arr := []RoomInfo{}
 		for _, v := range list {
 			r := v.(*Room)
-			if hasId(r.id) {
+			if ids[r.id] {
 				arr = append(arr, RoomInfo{
 					Id:        r.id,
 					Counts:    r.users.Length(),

@@ -1,70 +1,62 @@
 package net
 
-import (
-	"sync"
-	"websocket_server/logs"
-)
-
-// 注册的用户数据
+// 账号资料不持有连接，保证掉线后可以回收整个传输层。
 type RegisterUserData struct {
-	uid        int     // 用户唯一ID
-	userName   string  // 用户昵称
-	client     *Client // 用户引用的客户端
-	CustomData any     // 自定义数据，该参数在扩展自定义服务API时，可直接使用
+	uid        int
+	userName   string
+	CustomData any
 }
 
-// 用户数据数据库
+// 所有索引在所属应用的业务锁下更新。
 type UserDataSQL struct {
-	create_uid_index int                          // UID创建索引
-	lock             sync.Mutex                   // 创建锁
-	users            map[string]*RegisterUserData // 注册数据
+	create_uid_index int
+	users            map[string]*RegisterUserData
+	online           map[int]*Client
+	reserved         map[int]*Client
 }
 
-// 登陆角色
-func (u *UserDataSQL) login(c *Client, openId string, userName string) *RegisterUserData {
-	user, err := u.users[openId]
-	if err {
-		// 用户曾经登陆过，需要检测用户是否在线，否则会发生挤出的事件
-		if user.client != nil {
-			if user.client.room != nil {
-				// 如果原本就存在房间时，则需要把用户返回到房间中
-				r := user.client.room
-				r.ExitClient(user.client)
-				r.JoinClient(c)
-				logs.InfoM("该用户[" + user.client.name + "]仍然在房间中，加入房间")
-			}
-			logs.InfoM(user.client.name + "掉线处理")
-			user.client.SendError(LOGIN_OUT_ERROR, Login, "用户已在其他地方登录")
-			user.client.Close()
-			user.userName = userName
-		}
-	} else {
-		// 新用户
+func (u *UserDataSQL) login(c *Client, openID string, name string) {
+	var account *RegisterUserData = u.users[openID]
+	if account == nil {
 		u.create_uid_index++
-		u.lock.Lock()
-		u.users[openId] = &RegisterUserData{
-			uid:      u.create_uid_index,
-			userName: userName,
-		}
-		u.lock.Unlock()
-		user = u.users[openId]
+		account = &RegisterUserData{uid: u.create_uid_index}
+		u.users[openID] = account
 	}
-	user.client = c
-	c.uid = user.uid
-	c.name = user.userName
-	return u.users[openId]
-}
-
-// 通过UID获取用户数据
-func (u *UserDataSQL) GetUserDataByUid(uid int) *RegisterUserData {
-	u.lock.Lock()
-	defer u.lock.Unlock()
-	for _, rud := range u.users {
-		if rud.uid == uid {
-			if rud.client != nil {
-				return rud
+	account.userName = name
+	c.account = account
+	c.uid = account.uid
+	c.name = name
+	var old *Client = u.online[c.uid]
+	if old == nil {
+		old = u.reserved[c.uid]
+	}
+	u.online[c.uid] = c
+	if old == nil {
+		return
+	}
+	if old.expiry != nil {
+		old.expiry.Stop()
+		delete(u.reserved, c.uid)
+	}
+	if r := old.room; r != nil && !r.removed {
+		// 原位交接，避免唯一成员短暂离房导致房间编号被回收。
+		for i, v := range r.users.List {
+			if v == old {
+				r.users.List[i] = c
+				c.room, c.seat, c.userData, c.frames, c.inputBytes = r, old.seat, old.userData, old.frames, old.inputBytes
+				old.room = nil
+				if r.master == old {
+					r.master = c
+				}
+				c.SendToUserOp(&ClientMessage{Op: GetRoomData, Data: r.GetRoomData()})
+				r.onRoomChanged()
+				break
 			}
 		}
 	}
-	return nil
+	if old.WebSocket != nil {
+		old.SendError(LOGIN_OUT_ERROR, Login, "用户已在其他地方登录")
+		old.detach()
+		old.Close()
+	}
 }
