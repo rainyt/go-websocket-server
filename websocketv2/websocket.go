@@ -87,13 +87,23 @@ func (c *WebSocket) cleanup() {
 	c.isClosed = true
 	c.closeMu.Unlock()
 
-	// 锁外执行 channel 发送和连接关闭，避免阻塞
+	// 先关闭底层连接，确保 FD 立即释放，不受 unregister 通道阻塞影响
+	c.conn.Close()
+
+	// 非阻塞发送到 unregister 通道，防止 hub 处理慢或挂掉时阻塞 cleanup 导致 FD 泄漏
 	data := &RegisterClient{
 		Client: c,
 	}
-	logs.InfoM("ready unregister", data.Client)
-	SERVER_HUB.unregister <- data
-	c.conn.Close()
+	select {
+	case SERVER_HUB.unregister <- data:
+		logs.InfoM("ready unregister", data.Client)
+	default:
+		logs.ErrorF("unregister channel full, triggering callback directly")
+		// 通道满时直接异步执行回调，不阻塞当前 goroutine 退出
+		if c.OnUserOutCallback != nil {
+			go c.OnUserOutCallback()
+		}
+	}
 }
 
 func CreateWebSocketClient(conn *websocket.Conn) *WebSocket {

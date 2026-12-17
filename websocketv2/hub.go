@@ -1,6 +1,9 @@
 package websocketv2
 
-import "websocket_server/logs"
+import (
+	"websocket_server/logs"
+	"websocket_server/runtime"
+)
 
 type RegisterClient struct {
 	// 客户端
@@ -15,7 +18,7 @@ type ServerHub struct {
 	// 绑定用户ID的客户端
 	clientsByUserId map[string]*WebSocket
 
-	// 客户端退出流程
+	// 客户端退出流程（带缓冲，防止 cleanup 阻塞）
 	unregister chan *RegisterClient
 }
 
@@ -23,7 +26,7 @@ type ServerHub struct {
 func CreateServerHub() *ServerHub {
 	return &ServerHub{
 		clientsByUserId: make(map[string]*WebSocket),
-		unregister:      make(chan *RegisterClient),
+		unregister:      make(chan *RegisterClient, 1024),
 	}
 }
 
@@ -36,10 +39,16 @@ func Init() {
 		return
 	}
 	SERVER_HUB = CreateServerHub()
-	for data := range SERVER_HUB.unregister {
-		logs.InfoM("unregister", data.Client)
-		if data.Client.OnUserOutCallback != nil {
-			go data.Client.OnUserOutCallback()
+	// hub 事件循环：GoRecover 防止 panic 导致整个事件循环挂掉
+	// 即使 hub 意外退出，cleanup() 中的 select+fallback 也会保证 OnUserOutCallback 被调用
+	go func() {
+		defer runtime.GoRecover()
+		for data := range SERVER_HUB.unregister {
+			logs.InfoM("unregister", data.Client)
+			if data.Client.OnUserOutCallback != nil {
+				go data.Client.OnUserOutCallback()
+			}
 		}
-	}
+		logs.ErrorF("ServerHub 事件循环退出（通道被关闭）")
+	}()
 }

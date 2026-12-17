@@ -115,7 +115,16 @@ func (s *Server) Listen(ip string, port int) {
 	httpServer.GET("/hxonline", upgradeToWebsocket)
 	httpServer.GET("/hxonline/v2", upgradeToWebsocket)
 	httpServer.GET("/hello", healthCheck)
-	if err := httpServer.Run(ip + ":" + fmt.Sprint(port)); err != nil {
+	// 使用自定义 http.Server 设置超时，防止慢客户端占用 goroutine
+	svr := &http.Server{
+		Addr:              ip + ":" + fmt.Sprint(port),
+		Handler:           httpServer,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+	if err := svr.ListenAndServe(); err != nil {
 		logs.FatalF("服务器启动失败: %v", err)
 	}
 }
@@ -130,7 +139,15 @@ func (s *Server) ListenTLS(ip string, port int) {
 	httpServer.GET("/hxonline", upgradeToWebsocket)
 	httpServer.GET("/hxonline/v2", upgradeToWebsocket)
 	httpServer.GET("/hello", healthCheck)
-	if err := httpServer.RunTLS(ip+":"+fmt.Sprint(port), "tls.pem", "tls.key"); err != nil {
+	svr := &http.Server{
+		Addr:              ip + ":" + fmt.Sprint(port),
+		Handler:           httpServer,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+	if err := svr.ListenAndServeTLS("tls.pem", "tls.key"); err != nil {
 		logs.FatalF("服务器TLS启动失败: %v", err)
 	}
 }
@@ -156,7 +173,14 @@ func healthCheck(c *gin.Context) {
 func upgradeToWebsocket(c *gin.Context) {
 	conn, err := upgrader.Upgrade(c.Writer, c.Request, nil)
 	if err != nil {
-		logs.ErrorM(err)
+		// 记录详细上下文，方便定位是谁在发非 WebSocket 请求
+		logs.ErrorF("WebSocket升级失败: %v, method=%s, path=%s, remote=%s, user-agent=%s, connection=%s, upgrade=%s",
+			err, c.Request.Method, c.Request.URL.Path,
+			c.Request.RemoteAddr, c.Request.Header.Get("User-Agent"),
+			c.Request.Header.Get("Connection"), c.Request.Header.Get("Upgrade"))
+		c.JSON(http.StatusBadRequest, gin.H{
+			"error": "this endpoint requires websocket upgrade",
+		})
 		return
 	}
 	logs.InfoM("upgradeToWebsocket...")
